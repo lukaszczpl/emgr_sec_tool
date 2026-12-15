@@ -142,9 +142,16 @@ def parse_product_filter(values):
     return selected or None
 
 
+_AIX_VERSION_CLASSIFICATION_PATTERN = re.compile(
+    r"^(?:7100|7200|7300)TL\d{2}SP\d{2}$"
+)
+
+
 def classification_matches_filter(classification, product_filter):
     if not product_filter:
         return True
+    if _AIX_VERSION_CLASSIFICATION_PATTERN.match(classification):
+        return "AIX" in product_filter
     prefix = classification.split("_", 1)[0].upper()
     return prefix in product_filter
 
@@ -164,6 +171,8 @@ def _nested_archive_relevant(archive, parsed_advisory, product_filter):
         return True
     found_apar = False
     for name in names:
+        if name.lower().endswith((".tar", ".tar.z")):
+            return True
         match = _APAR_PATTERN.search(name)
         if not match:
             continue
@@ -907,15 +916,17 @@ def extract_archive(archive, extract_root, product_filter=None, parsed_advisory=
                     "outer archive remains extracted"
                 )
         elif extracted.name.lower().endswith(".tar.z"):
-            if not _nested_archive_relevant(
-                extracted, parsed_advisory, product_filter
-            ):
-                continue
             try:
-                nested_root = extracted.parent / (extracted.name + ".contents")
                 with tempfile.TemporaryDirectory() as temporary:
                     decompressed = Path(temporary) / "archive.tar"
                     if decompress_dot_z(extracted, decompressed):
+                        if not _nested_archive_relevant(
+                            decompressed, parsed_advisory, product_filter
+                        ):
+                            continue
+                        nested_root = extracted.parent / (
+                            extracted.name + ".contents"
+                        )
                         extract_tar(decompressed, nested_root)
                     else:
                         nested_errors.append(
@@ -991,6 +1002,12 @@ def inspect_archive(archive, extract_root, advisory_text=None, product_filter=No
         archive, extract_root, product_filter, parsed_advisory
     )
     if error is not None and not extract_root.is_dir():
+        if product_filter:
+            classifications = {
+                classification
+                for classification in classifications
+                if classification_matches_filter(classification, product_filter)
+            }
         return sorted(classifications), error
     return classify_extracted_archive(
         archive, extract_root, advisory_text, parsed_advisory, product_filter
