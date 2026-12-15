@@ -20,6 +20,7 @@ from pathlib import Path
 
 DEFAULT_URL = "https://aix.software.ibm.com/aix/efixes/security/"
 CHUNK_SIZE = 1024 * 1024
+MANDATORY_FIXES_FILE = "mandatory_fixes.cfg"
 
 _LISTING_PATTERN = re.compile(
     r'href="([^"]+)"[^>]*>([^<]+)</a>\s+'
@@ -268,6 +269,23 @@ def find_package_entries(entries, package):
         elif entry["name"].lower().startswith(prefix):
             matches.append(entry)
     return matches
+
+
+def load_mandatory_fixes(path=None):
+    if path is None:
+        path = Path(MANDATORY_FIXES_FILE)
+    if not path.is_file():
+        return []
+    packages = []
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        for part in line.split(","):
+            name = part.strip()
+            if name and name not in packages:
+                packages.append(name)
+    return packages
 
 
 def manifest_name_for_package(package, archive_name=None):
@@ -1200,6 +1218,15 @@ def main(argv=None):
             if entry["name"].lower().endswith((".tar", ".tar.z"))
         ]
     else:
+        seen = set()
+        for package in load_mandatory_fixes():
+            for entry in find_package_entries(entries, package):
+                if not entry["name"].lower().endswith((".tar", ".tar.z")):
+                    continue
+                if entry["name"] in seen:
+                    continue
+                seen.add(entry["name"])
+                matching.append(entry)
         for entry in entries:
             modified = entry["modified"]
             if modified is not None and modified.tzinfo is None:
@@ -1207,6 +1234,9 @@ def main(argv=None):
             if modified is not None and modified < cutoff:
                 continue
             if args.include_all or is_fix_archive(entry["name"]):
+                if entry["name"] in seen:
+                    continue
+                seen.add(entry["name"])
                 matching.append(entry)
 
     if args.dry_run:

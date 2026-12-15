@@ -85,6 +85,8 @@ same exact AIX or VIOS directory.
 - `--aggregate` / `--latest` creates `AIX7.2_Latest`, `AIX7.3_Latest` and
   `VIOS4_Latest` directories in `installp/` and `emgr/` from the highest
   version directories plus shared fixes from aggregate directories.
+- `mandatory_fixes.cfg` lists packages that are always downloaded first,
+  regardless of `--days`, and distributed like regular fixes.
 
 ## Validation
 

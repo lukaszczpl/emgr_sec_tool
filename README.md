@@ -44,6 +44,14 @@ archive and advisory in the IBM directory, downloads both, and creates
 `AIX_<level>` and `VIOS_<level>` output directories as described in the
 advisory.
 
+Mandatory fixes listed in `mandatory_fixes.cfg` (one package per line, `#`
+comments allowed) are always selected first, regardless of `--days`, and are
+downloaded and distributed like regular fixes:
+
+```sh
+python3 aix_security_fetch.py --days 7
+```
+
 Download all directory entries, including advisories and signatures:
 
 ```sh
