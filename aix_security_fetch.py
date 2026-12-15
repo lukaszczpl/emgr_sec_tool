@@ -6,6 +6,7 @@ import html
 import json
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tarfile
@@ -1115,6 +1116,142 @@ def _package_version_identity(name):
     return base, branch, tuple(int(part) for part in parts)
 
 
+_BFF_MAGIC = (0x09006BEA, 0x09006FEA)
+_BFF_VRMF_RE = re.compile(r"\b(\d+\.\d+\.\d+\.\d+)\b")
+_BFF_FILESET_RE = re.compile(
+    r"^([A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+)\s+(\d+\.\d+\.\d+\.\d+)",
+    re.MULTILINE,
+)
+_BFF_LPP_HEADER_RE = re.compile(
+    r"^\s*\d+\s+[RUru]\s+[ISBisb]\s+(\S+)", re.MULTILINE
+)
+_BFF_VALID_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.\-]*$")
+
+
+def is_bff_file(path):
+    try:
+        with path.open("rb") as handle:
+            data = handle.read(4)
+    except OSError:
+        return False
+    if len(data) < 4:
+        return False
+    return struct.unpack(">I", data)[0] in _BFF_MAGIC
+
+
+def _bff_text_blocks(data, min_len=12):
+    pattern = re.compile(
+        rb"[\x09\x0a\x0d\x20-\x7e]{" + str(min_len).encode() + rb",}"
+    )
+    return [
+        match.group().decode("ascii", errors="ignore")
+        for match in pattern.finditer(data)
+    ]
+
+
+def _parse_bff_lpp(text):
+    package = None
+    vrmf = None
+    match = _BFF_LPP_HEADER_RE.search(text)
+    if match:
+        package = match.group(1)
+        line = text[match.start():match.start() + 200].split("\n")[0]
+        version_match = _BFF_VRMF_RE.search(line)
+        if version_match:
+            vrmf = version_match.group(1)
+        else:
+            version_match = _BFF_VRMF_RE.search(package)
+            if version_match:
+                vrmf = version_match.group(1)
+    if package and not _BFF_VALID_NAME_RE.match(package):
+        package = None
+    for fileset_match in _BFF_FILESET_RE.finditer(text):
+        fileset_name, fileset_vrmf = fileset_match.groups()
+        if not _BFF_VALID_NAME_RE.match(fileset_name):
+            continue
+        if vrmf is None:
+            vrmf = fileset_vrmf
+        if package is None:
+            package = fileset_name
+    return package, vrmf
+
+
+def get_bff_info(path):
+    try:
+        with path.open("rb") as handle:
+            raw = handle.read(256 * 1024)
+    except OSError:
+        return None
+    candidates = []
+    for block in _bff_text_blocks(raw):
+        if not _BFF_VRMF_RE.search(block):
+            continue
+        has_header = bool(_BFF_LPP_HEADER_RE.search(block))
+        has_fileset = bool(_BFF_FILESET_RE.search(block))
+        if not (has_header or has_fileset):
+            continue
+        score = (2 if has_header else 0) + (1 if has_fileset else 0)
+        candidates.append((score, block))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    package, vrmf = _parse_bff_lpp(candidates[0][1])
+    if not package or not vrmf:
+        return None
+    return {"package": package, "vrmf": vrmf}
+
+
+def _bff_standard_name(path, fallback_vrmf=None):
+    info = get_bff_info(path)
+    if info:
+        return f"{info['package']}.{info['vrmf']}"
+    if fallback_vrmf:
+        return f"{path.name}.{fallback_vrmf}"
+    return None
+
+
+def _archive_vrmf(archive):
+    match = re.search(r"(\d+\.\d+\.\d+\.\d+)", archive.name)
+    return match.group(1) if match else None
+
+
+def _unpack_bff_tar(archive, target_dir):
+    extracted = 0
+    fallback_vrmf = _archive_vrmf(archive)
+    with tempfile.TemporaryDirectory() as temporary:
+        temp_root = Path(temporary)
+        try:
+            extract_tar(archive, temp_root)
+        except (tarfile.TarError, OSError, ValueError):
+            return 0
+        for candidate in sorted(temp_root.rglob("*")):
+            if not candidate.is_file() or not is_bff_file(candidate):
+                continue
+            name = _bff_standard_name(candidate, fallback_vrmf) or candidate.name
+            destination = target_dir / name
+            if not destination.exists():
+                shutil.copy2(candidate, destination)
+                extracted += 1
+    return extracted
+
+
+def _normalize_bff_names(directory):
+    renamed = 0
+    for path in sorted(directory.iterdir()):
+        if not path.is_file() or not is_bff_file(path):
+            continue
+        name = _bff_standard_name(path)
+        if not name or name == path.name:
+            continue
+        destination = directory / name
+        if destination.exists():
+            path.unlink()
+        else:
+            path.rename(destination)
+        renamed += 1
+    return renamed
+
+
 def _prune_older_versions(directory):
     if not directory.is_dir():
         return 0
@@ -1181,6 +1318,10 @@ def aggregate_latest_directories(base_dirs, product_filter=None):
                 _copy_missing_files(highest, staging_dir)
                 for aggregate_name in aggregate_names:
                     _copy_missing_files(base / aggregate_name, staging_dir)
+                for archive in sorted(staging_dir.glob("*.tar")):
+                    if _unpack_bff_tar(archive, staging_dir):
+                        archive.unlink()
+                _normalize_bff_names(staging_dir)
                 _prune_older_versions(staging_dir)
                 try:
                     if target_dir.exists():
