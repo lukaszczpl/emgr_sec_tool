@@ -82,6 +82,9 @@ same exact AIX or VIOS directory.
   explicitly used.
 - `--filter AIX` / `--filter VIOS` limits nested archive extraction,
   classification and package distribution to the selected product(s).
+- `--aggregate` / `--latest` creates `AIX7.2_Latest`, `AIX7.3_Latest` and
+  `VIOS4_Latest` directories in `installp/` and `emgr/` from the highest
+  version directories plus shared fixes from aggregate directories.
 
 ## Validation
 

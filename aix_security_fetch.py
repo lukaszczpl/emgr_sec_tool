@@ -108,6 +108,16 @@ def build_parser():
         ),
     )
     parser.add_argument(
+        "--aggregate", "--latest", "--agregate", "--lastest",
+        dest="aggregate",
+        action="store_true",
+        help=(
+            "Create AIX7.2_Latest, AIX7.3_Latest and VIOS4_Latest directories "
+            "in installp and emgr from the highest version directories and "
+            "aggregate directories."
+        ),
+    )
+    parser.add_argument(
         "--timeout",
         type=positive_int,
         default=60,
@@ -1045,6 +1055,62 @@ def copy_download(archive, output_root, classifications):
         shutil.copy2(archive, target_dir / archive.name)
 
 
+def _version_key(name):
+    return tuple(int(part) for part in re.findall(r"\d+", name))
+
+
+def _copy_missing_files(source_dir, target_dir):
+    if not source_dir.is_dir():
+        return 0
+    target_dir.mkdir(parents=True, exist_ok=True)
+    copied = 0
+    for source in sorted(source_dir.iterdir()):
+        if not source.is_file():
+            continue
+        if source.name.lower().startswith("manifest"):
+            continue
+        destination = target_dir / source.name
+        if destination.exists():
+            continue
+        shutil.copy2(source, destination)
+        copied += 1
+    return copied
+
+
+def aggregate_latest_directories(base_dirs, product_filter=None):
+    groups = (
+        ("AIX", "7.2", "AIX7.2_Latest", ("AIX_ALL", "AIX_7.2")),
+        ("AIX", "7.3", "AIX7.3_Latest", ("AIX_ALL", "AIX_7.2", "AIX_7.3")),
+        ("VIOS", "4", "VIOS4_Latest", ("VIOS_ALL", "VIOS_4.1")),
+    )
+    created = []
+    for base in base_dirs:
+        if not base.is_dir():
+            continue
+        for product, major, target_name, aggregate_names in groups:
+            if product_filter and product not in product_filter:
+                continue
+            prefix = f"{product}_{major}"
+            candidates = [
+                directory
+                for directory in base.iterdir()
+                if directory.is_dir()
+                and directory.name.startswith(prefix)
+                and re.fullmatch(
+                    r"\.\d+(?:\.\d+)*", directory.name[len(prefix):]
+                )
+            ]
+            if not candidates:
+                continue
+            highest = max(candidates, key=lambda directory: _version_key(directory.name))
+            target_dir = base / target_name
+            _copy_missing_files(highest, target_dir)
+            for aggregate_name in aggregate_names:
+                _copy_missing_files(base / aggregate_name, target_dir)
+            created.append(target_dir)
+    return created
+
+
 def main(argv=None):
     parser = build_parser()
     if argv is None:
@@ -1278,6 +1344,11 @@ def main(argv=None):
         manifest_name = manifest_name_for_package(args.package, archive_name)
         existing_manifest = find_existing_manifest(manifest_name, args.output)
         if processed == 0 and existing_manifest is not None:
+            if args.aggregate:
+                aggregate_latest_directories(
+                    (Path("installp"), Path("emgr")),
+                    product_filter,
+                )
             print(f"Processed 0 file(s). Manifest: {existing_manifest}")
             return 0
         manifest_dir = manifest_directory_for_package(
@@ -1290,6 +1361,11 @@ def main(argv=None):
         manifest_name = "manifest.json"
         manifest_dir = args.output
     manifest_path = write_manifest(manifest_dir, manifest_name, manifest)
+    if args.aggregate:
+        aggregate_latest_directories(
+            (Path("installp"), Path("emgr")),
+            product_filter,
+        )
     print(f"Processed {processed} file(s). Manifest: {manifest_path}")
     return 0
 

@@ -69,6 +69,17 @@ Select both products explicitly:
 python3 aix_security_fetch.py --days 30 --filter AIX,VIOS
 ```
 
+Create the `*_Latest` aggregate directories after downloading:
+
+```sh
+python3 aix_security_fetch.py --days 30 --aggregate
+```
+
+This copies files from the highest version directory for each product line
+(`AIX_7.2.*`, `AIX_7.3.*`, `VIOS_4.1.*`) into `AIX7.2_Latest`,
+`AIX7.3_Latest` and `VIOS4_Latest` under both `installp/` and `emgr/`, then
+adds shared fixes from `AIX_ALL`, `AIX_7.2`, `AIX_7.3` and `VIOS_ALL`.
+
 ## Command-Line Parameters
 
 - `-d`, `--days DAYS`: positive number of days used as the modification-date
@@ -82,6 +93,9 @@ python3 aix_security_fetch.py --days 30 --filter AIX,VIOS
 - `--include-all`: include every listing entry instead of fix archives only
 - `--filter PRODUCT`: only unpack and distribute packages for `AIX` or `VIOS`;
   repeat or comma-separate to select both
+- `--aggregate` (aliases `--latest`, `--agregate`, `--lastest`): create
+  `AIX7.2_Latest`, `AIX7.3_Latest` and `VIOS4_Latest` directories in `installp`
+  and `emgr` from the highest version directories and aggregate directories
 - `--timeout SECONDS`: HTTP timeout; default: `60`
 - `-h`, `--help`: print command help
 
