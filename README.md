@@ -24,7 +24,7 @@ python3 aix_security_fetch.py
 Download fixes modified in the last 30 days:
 
 ```sh
-python3 aix_security_fetch.py --days 30 --output aix_security_fixes
+python3 aix_security_fetch.py --days 30 --output emgr
 ```
 
 Preview matching files without downloading:
@@ -63,7 +63,7 @@ python3 aix_security_fetch.py --days 30 --url https://aix.software.ibm.com/aix/e
 - `-p`, `--package PACKAGE`: download one named package without applying the
   `--days` cutoff
 - `-o`, `--output DIRECTORY`: output root; default:
-  `aix_security_fixes`
+  `emgr`
 - `-u`, `--url URL`: IBM AIX security fixes directory URL
 - `--dry-run`: list matching entries without downloading or unpacking
 - `--include-all`: include every listing entry instead of fix archives only
@@ -82,7 +82,7 @@ python3 aix_security_fetch.py --days 30 --url https://aix.software.ibm.com/aix/e
 Daily runs create `manifest.json`. A named `--package` run creates one manifest
 named after the fix advisory, for example:
 
-- `--package aix_vios_advisory2` -> `aix_security_fixes/manifest_aix_vios_advisory2.json`
+- `--package aix_vios_advisory2` -> `emgr/manifest_aix_vios_advisory2.json`
 - `--package perl_fix17` or `rpm_fix6` -> `installp/manifest_perl_advisory17.json` or `installp/manifest_rpm_advisory6.json`
 
 A `--days` run also writes a per-package manifest for every downloaded fix
@@ -112,7 +112,7 @@ the advisory. Proprietary `.epkg.Z` files are never unpacked.
 `.rte` files are fileset install packages. The script copies each `.rte` file,
 with matching `.sig` and `.4Ksig` signatures, into the program-root `installp/`
 directory below `AIX_<level>` or `VIOS_<level>` directories. Proprietary
-`.epkg.Z` packages continue to be placed under `aix_security_fixes/`.
+`.epkg.Z` packages continue to be placed under `emgr/`.
 
 When an advisory has no exact level mapping but lists broad affected products
 (for example `AIX 7.2, 7.3` and `VIOS 4.1`), the script classifies the fix as

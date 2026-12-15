@@ -3,7 +3,7 @@
 # Download and extraction directories
 /downloads/
 /extracted/
-/aix_security_fixes/
+/emgr/
 /installp/
 /manifest/
 

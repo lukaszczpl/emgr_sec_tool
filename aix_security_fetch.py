@@ -78,7 +78,7 @@ def build_parser():
     parser.add_argument(
         "-o", "--output",
         type=Path,
-        default=Path("aix_security_fixes"),
+        default=Path("emgr"),
         metavar="DIRECTORY",
         help="Root directory for downloaded fixes and manifest.",
     )
@@ -202,7 +202,7 @@ def manifest_name_for_package(package, archive_name=None):
 
 def find_existing_manifest(manifest_name, output_root):
     candidates = []
-    for directory in (output_root, Path("aix_security_fixes"), Path("installp")):
+    for directory in (output_root, Path("emgr"), Path("installp")):
         if directory not in candidates:
             candidates.append(directory)
     for directory in candidates:
@@ -244,7 +244,7 @@ def manifest_directory_for_package(
     }
 
     if epkg_present:
-        return Path("aix_security_fixes")
+        return Path("emgr")
     if rte_present or sections == {"FILESSET"} or "INSTALLP" in sections:
         return Path("installp")
     return output_root
@@ -603,7 +603,7 @@ def distribute_simple_fix_packages(
 
         target = f"{mapping['target_prefix']}_{mapping['level']}"
         if fix.lower().endswith(".epkg.z") and output_root.name == "installp":
-            target_root = output_root.parent / "aix_security_fixes"
+            target_root = output_root.parent / "emgr"
         else:
             target_root = output_root
         target_dir = target_root / target
@@ -1099,7 +1099,7 @@ def main(argv=None):
             parsed_advisory,
         )
         package_mappings += distribute_generic_fix_archives(
-            Path("aix_security_fixes"),
+            Path("emgr"),
             archive_extract,
             advisory_text,
             file_index,

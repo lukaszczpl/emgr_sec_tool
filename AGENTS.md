@@ -23,7 +23,7 @@ This repository uses English for all source help text and documentation.
 10. Daily runs use `manifest.json`. Every `--package` run uses a package-specific
     manifest named `manifest_<advisory-group>.json`, for example
     `manifest_aix_vios_advisory2.json` or `manifest_perl_advisory17.json`.
-    `.epkg.Z` and aggregate package manifests belong under `aix_security_fixes/`;
+    `.epkg.Z` and aggregate package manifests belong under `emgr/`;
     `.rte`/fileset manifests belong under `installp/`.
 
 ## AIX Version Classification
@@ -69,7 +69,7 @@ the package-to-APAR-to-level mappings in `manifest.json`.
 
 Fileset packages with `.rte` names belong in the program-root `installp/`
 directory, grouped as `AIX_<level>` or `VIOS_<level>`. Keep `.epkg.Z` packages
-under `aix_security_fixes/` and copy their `.sig`/`.4Ksig` companions to the
+under `emgr/` and copy their `.sig`/`.4Ksig` companions to the
 same exact AIX or VIOS directory.
 
 ## Archive Handling
