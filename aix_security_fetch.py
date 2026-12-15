@@ -48,7 +48,7 @@ _PREFIX_PATTERNS = tuple(
         (r"(?:^|/)53([a-zA-Z]|[0-9])", "AIX_5.3"),
     )
 )
-_AIX_LEVEL_PATTERN = re.compile(r"(?<!\d)(7\.\d+\.\d+)(?:\.\d+)?(?!\d)")
+_AIX_LEVEL_PATTERN = re.compile(r"(?<![\d.])(7\.[123]\.\d+)(?:\.\d+)?(?![\d.])")
 _VIOS_LEVEL_PATTERN = re.compile(r"(?<!\d)(4\.1\.\d+)(?:\.\d+)?(?!\d)")
 _APAR_PATTERN = re.compile(r"(IJ\d{5}|IZ\d{5})", re.IGNORECASE)
 _AUTHORITATIVE_CLASSIFICATION_PATTERN = re.compile(
@@ -328,14 +328,18 @@ def parse_generic_fix_advisory(text):
             continue
         if not current_product:
             continue
-        match = re.match(r"^(\d+(?:\.\d+)*)\s+(\S+\.(?:tar\.Z|epkg\.Z|rte))\b", stripped)
+        match = re.match(
+            r"^((?:\d+(?:\.\d+)*)(?:\s*,\s*\d+(?:\.\d+)*)*)\s+(\S+\.(?:tar\.Z|epkg\.Z|rte))\b",
+            stripped,
+        )
         if match:
-            level, fix = match.groups()
-            product = _product_for_level(level, current_product)
-            mappings[product].append({
-                "level": level,
-                "fix": fix,
-            })
+            levels_text, fix = match.groups()
+            for level in re.findall(r"\d+(?:\.\d+)*", levels_text):
+                product = _product_for_level(level, current_product)
+                mappings[product].append({
+                    "level": level,
+                    "fix": fix,
+                })
     return mappings
 
 
