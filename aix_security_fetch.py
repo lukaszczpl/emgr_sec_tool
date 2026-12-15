@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
@@ -1067,7 +1068,10 @@ def _copy_missing_files(source_dir, target_dir):
     for source in sorted(source_dir.iterdir()):
         if not source.is_file():
             continue
-        if source.name.lower().startswith("manifest"):
+        lower = source.name.lower()
+        if lower.startswith("manifest"):
+            continue
+        if lower.endswith((".sig", ".4ksig")):
             continue
         destination = target_dir / source.name
         if destination.exists():
@@ -1104,11 +1108,47 @@ def aggregate_latest_directories(base_dirs, product_filter=None):
                 continue
             highest = max(candidates, key=lambda directory: _version_key(directory.name))
             target_dir = base / target_name
+            if target_dir.exists():
+                shutil.rmtree(target_dir)
+            target_dir.mkdir(parents=True, exist_ok=True)
             _copy_missing_files(highest, target_dir)
             for aggregate_name in aggregate_names:
                 _copy_missing_files(base / aggregate_name, target_dir)
             created.append(target_dir)
     return created
+
+
+def cleanup_old_entries(directory, max_age_seconds=86400):
+    if not directory.is_dir():
+        return 0
+    cutoff = time.time() - max_age_seconds
+    removed = 0
+    for entry in list(directory.iterdir()):
+        try:
+            if entry.stat().st_mtime < cutoff:
+                if entry.is_dir() and not entry.is_symlink():
+                    shutil.rmtree(entry)
+                else:
+                    entry.unlink()
+                removed += 1
+                continue
+        except OSError:
+            continue
+        if entry.is_dir() and not entry.is_symlink():
+            for child in sorted(entry.rglob("*"), reverse=True):
+                try:
+                    if child.is_file() and child.stat().st_mtime < cutoff:
+                        child.unlink()
+                        removed += 1
+                except OSError:
+                    continue
+            for child in sorted(entry.rglob("*"), reverse=True):
+                if child.is_dir():
+                    try:
+                        child.rmdir()
+                    except OSError:
+                        pass
+    return removed
 
 
 def main(argv=None):
@@ -1126,6 +1166,8 @@ def main(argv=None):
         parser.error(str(error))
     cutoff = datetime.now(timezone.utc) - timedelta(days=args.days)
     args.output.mkdir(parents=True, exist_ok=True)
+    cleanup_old_entries(Path("downloads"))
+    cleanup_old_entries(Path("extracted"))
 
     try:
         listing_html = fetch_text(args.url, args.timeout)
