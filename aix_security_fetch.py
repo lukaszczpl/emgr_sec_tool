@@ -267,31 +267,50 @@ def advisory_name_for_archive(name):
     return re.sub(r"(?i)(?:ifix|fix)", "advisory", stem) + ".asc"
 
 
-def parse_aix_advisory(text):
-    mappings = []
-    lines = text.splitlines()
-    in_aix_table = False
-    for line in lines:
+def _product_for_level(level, header_product):
+    if re.fullmatch(r"4\.1\.\d+", level):
+        return "VIOS"
+    if re.fullmatch(r"7\.\d+\.\d+(?:\.\d+)?", level):
+        return "AIX"
+    return header_product
+
+
+def _parse_level_fix_tables(text):
+    tables = {"AIX": [], "VIOS": []}
+    in_table = False
+    header_product = None
+    table_rows = 0
+    for line in text.splitlines():
         stripped = line.strip()
-        if re.match(r"^AIX\s+Level\s+Fix\b", stripped, re.IGNORECASE):
-            in_aix_table = True
+        header = re.match(
+            r"^(AIX|VIOS)\s+Level\s+Fix\b", stripped, re.IGNORECASE
+        )
+        if header:
+            in_table = True
+            header_product = header.group(1).upper()
+            table_rows = 0
             continue
-        if in_aix_table:
-            if re.match(r"^VIOS\s+Level\b", stripped, re.IGNORECASE):
-                break
-            if re.match(r"^[-=]+$", stripped):
-                continue
-            if not stripped or re.match(r"^(VIOS Level|IMPORTANT|AIX and|FIXES)\b", stripped, re.IGNORECASE):
-                if mappings:
-                    break
-                continue
-            match = re.match(r"^(\d+\.\d+(?:\.\d+)+)\s+(\S+)\s*$", stripped)
-            if match:
-                level, fix = match.groups()
-                mappings.append({"level": level, "fix": fix})
-            elif mappings:
-                break
-    return mappings
+        if not in_table:
+            continue
+        if re.match(r"^[-=]+$", stripped):
+            continue
+        if not stripped:
+            if table_rows:
+                in_table = False
+            continue
+        match = re.match(r"^(\d+(?:\.\d+){2,})(?:\.x)?\s+(\S+)", stripped)
+        if match:
+            level, fix = match.groups()
+            product = _product_for_level(level, header_product)
+            tables[product].append({"level": level, "fix": fix})
+            table_rows += 1
+        elif table_rows:
+            in_table = False
+    return tables
+
+
+def parse_aix_advisory(text):
+    return _parse_level_fix_tables(text)["AIX"]
 
 
 def parse_generic_fix_advisory(text):
@@ -356,25 +375,7 @@ def parse_fix_table(text):
 
 
 def parse_vios_advisory(text):
-    mappings = []
-    in_vios_table = False
-    for line in text.splitlines():
-        stripped = line.strip()
-        if re.match(r"^VIOS\s+Level\s+Fix\b", stripped, re.IGNORECASE):
-            in_vios_table = True
-            continue
-        if in_vios_table:
-            if re.match(r"^[-=]+$", stripped):
-                continue
-            match = re.match(r"^(\d+\.\d+\.\d+)\s+(\S+)\s*$", stripped)
-            if match:
-                level, fix = match.groups()
-                mappings.append({"level": level, "fix": fix})
-            elif mappings and not stripped:
-                continue
-            elif mappings:
-                break
-    return mappings
+    return _parse_level_fix_tables(text)["VIOS"]
 
 
 def parse_advisory_levels(text):
@@ -395,7 +396,7 @@ def _parse_advisory(text):
             "fix_table": [],
             "apar_mappings": [],
         }
-    return {
+    parsed = {
         "aix": parse_aix_advisory(text),
         "vios": parse_vios_advisory(text),
         "generic": parse_generic_fix_advisory(text),
@@ -404,6 +405,27 @@ def _parse_advisory(text):
         "fix_table": parse_fix_table(text),
         "apar_mappings": parse_apar_package_mappings(text),
     }
+    affected = parsed["affected"]
+    if affected["AIX"] or affected["VIOS"]:
+        if not affected["AIX"]:
+            parsed["aix"] = []
+            parsed["generic"]["AIX"] = []
+            parsed["levels"]["AIX"] = []
+        if not affected["VIOS"]:
+            parsed["vios"] = []
+            parsed["generic"]["VIOS"] = []
+            parsed["levels"]["VIOS"] = []
+        for item in parsed["apar_mappings"]:
+            if not affected["AIX"]:
+                item["aix"] = []
+            if not affected["VIOS"]:
+                item["vios"] = []
+        parsed["apar_mappings"] = [
+            item
+            for item in parsed["apar_mappings"]
+            if item["aix"] or item["vios"]
+        ]
+    return parsed
 
 
 def _classifications_from_parsed_advisory(parsed):
@@ -569,7 +591,11 @@ def distribute_simple_fix_packages(
             continue
 
         target = f"{mapping['target_prefix']}_{mapping['level']}"
-        target_dir = output_root / target
+        if fix.lower().endswith(".epkg.z") and output_root.name == "installp":
+            target_root = output_root.parent / "aix_security_fixes"
+        else:
+            target_root = output_root
+        target_dir = target_root / target
         target_dir.mkdir(parents=True, exist_ok=True)
         for candidate in (
             source,
@@ -768,6 +794,7 @@ def extract_archive(archive, extract_root):
         return "downloaded; archive format not unpacked"
 
     pending = list(extract_root.rglob("*"))
+    nested_errors = []
     index = 0
     while index < len(pending):
         extracted = pending[index]
@@ -779,8 +806,11 @@ def extract_archive(archive, extract_root):
             try:
                 nested_root = extracted.parent / (extracted.name + ".contents")
                 extract_tar(extracted, nested_root)
-            except (tarfile.TarError, OSError, ValueError) as error:
-                error = f"{error}; outer archive remains extracted"
+            except (tarfile.TarError, OSError, ValueError) as nested_error:
+                nested_errors.append(
+                    f"{extracted.name}: {nested_error}; "
+                    "outer archive remains extracted"
+                )
         elif extracted.name.lower().endswith(".tar.z"):
             try:
                 nested_root = extracted.parent / (extracted.name + ".contents")
@@ -788,10 +818,20 @@ def extract_archive(archive, extract_root):
                     decompressed = Path(temporary) / "archive.tar"
                     if decompress_dot_z(extracted, decompressed):
                         extract_tar(decompressed, nested_root)
-            except (tarfile.TarError, OSError, ValueError) as error:
-                error = f"{error}; nested .tar.Z remains compressed"
+                    else:
+                        nested_errors.append(
+                            f"{extracted.name}: no .Z decompressor available; "
+                            "nested .tar.Z remains compressed"
+                        )
+            except (tarfile.TarError, OSError, ValueError) as nested_error:
+                nested_errors.append(
+                    f"{extracted.name}: {nested_error}; "
+                    "nested .tar.Z remains compressed"
+                )
         if nested_root is not None and nested_root.is_dir():
             pending.extend(nested_root.rglob("*"))
+    if nested_errors:
+        return "not extracted: " + "; ".join(nested_errors)
     return None
 
 
@@ -943,7 +983,11 @@ def main(argv=None):
         if not name or name in (".", ".."):
             continue
         is_fix = is_fix_archive(name)
-        package_manifest_name = manifest_name_for_package(name, name) if is_fix else None
+        package_manifest_name = (
+            manifest_name_for_package(name, name)
+            if is_fix or name.lower().endswith((".tar", ".tar.z"))
+            else None
+        )
         existing_manifest = (
             find_existing_manifest(package_manifest_name, args.output)
             if package_manifest_name
@@ -978,7 +1022,20 @@ def main(argv=None):
             try:
                 candidate_advisory = fetch_text(advisory_url, args.timeout)
                 candidate_parsed = _parse_advisory(candidate_advisory)
-                if candidate_parsed["aix"] or candidate_parsed["generic"]["AIX"]:
+                if (
+                    candidate_parsed["aix"]
+                    or candidate_parsed["vios"]
+                    or candidate_parsed["generic"]["AIX"]
+                    or candidate_parsed["generic"]["VIOS"]
+                    or candidate_parsed["apar_mappings"]
+                    or (
+                        candidate_parsed["fix_table"]
+                        and (
+                            candidate_parsed["affected"]["AIX"]
+                            or candidate_parsed["affected"]["VIOS"]
+                        )
+                    )
+                ):
                     advisory_text = candidate_advisory
                     parsed_advisory = candidate_parsed
                     advisory_file = downloads / advisory_name
