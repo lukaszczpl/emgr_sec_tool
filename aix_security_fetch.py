@@ -331,7 +331,8 @@ def parse_generic_fix_advisory(text):
         match = re.match(r"^(\d+(?:\.\d+)*)\s+(\S+\.(?:tar\.Z|epkg\.Z|rte))\b", stripped)
         if match:
             level, fix = match.groups()
-            mappings[current_product].append({
+            product = _product_for_level(level, current_product)
+            mappings[product].append({
                 "level": level,
                 "fix": fix,
             })
@@ -341,6 +342,7 @@ def parse_generic_fix_advisory(text):
 def parse_affected_products(text):
     affected = {"AIX": [], "VIOS": []}
     in_section = False
+    current_product = None
     for line in text.splitlines():
         stripped = line.strip()
         if re.match(r"^AFFECTED PRODUCTS AND VERSIONS:", stripped, re.IGNORECASE):
@@ -349,16 +351,21 @@ def parse_affected_products(text):
         if not in_section:
             continue
         if not stripped:
-            if affected["AIX"] or affected["VIOS"]:
-                break
             continue
         match = re.match(r"^(AIX|VIOS)\s+(.+)$", stripped, re.IGNORECASE)
         if match:
             product, versions = match.groups()
+            current_product = product.upper()
             for version in re.findall(r"\d+\.\d+", versions):
-                if version not in affected[product.upper()]:
-                    affected[product.upper()].append(version)
-        elif affected["AIX"] or affected["VIOS"]:
+                if version not in affected[current_product]:
+                    affected[current_product].append(version)
+            continue
+        if current_product and re.fullmatch(r"[\d.,\s]+", stripped):
+            for version in re.findall(r"\d+\.\d+", stripped):
+                if version not in affected[current_product]:
+                    affected[current_product].append(version)
+            continue
+        if affected["AIX"] or affected["VIOS"]:
             break
     return affected
 
@@ -882,11 +889,11 @@ def inspect_archive(archive, extract_root, advisory_text=None):
         classifications.update(classify_text(advisory_text, "advisory.asc"))
 
     error = extract_archive(archive, extract_root)
-    if error is not None:
+    if error is not None and not extract_root.is_dir():
         return sorted(classifications), error
     return classify_extracted_archive(
         archive, extract_root, advisory_text, parsed_advisory
-    ), None
+    ), error
 
 
 def find_embedded_advisory(extracted_root):
@@ -1059,7 +1066,7 @@ def main(argv=None):
                     advisory_text,
                     encoding="utf-8",
                 )
-        if error is None:
+        if error is None or archive_extract.is_dir():
             classifications = classify_extracted_archive(
                 archive, archive_extract, advisory_text, parsed_advisory
             )
