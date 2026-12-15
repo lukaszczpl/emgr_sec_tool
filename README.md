@@ -85,6 +85,11 @@ named after the fix advisory, for example:
 - `--package aix_vios_advisory2` -> `aix_security_fixes/manifest_aix_vios_advisory2.json`
 - `--package perl_fix17` or `rpm_fix6` -> `installp/manifest_perl_advisory17.json` or `installp/manifest_rpm_advisory6.json`
 
+A `--days` run also writes a per-package manifest for every downloaded fix
+archive, using the same naming and directory rules as `--package`. If a
+per-package manifest already exists, that archive is skipped and not downloaded
+again.
+
 For each fix tar, the script tries to download the matching advisory
 `*_advisory*.asc`. Exact package-to-AIX-level rows from the `AIX Level / Fix`
 table are saved as `AIX_<level>` directories and in `manifest.json`. If no
@@ -108,6 +113,12 @@ the advisory. Proprietary `.epkg.Z` files are never unpacked.
 with matching `.sig` and `.4Ksig` signatures, into the program-root `installp/`
 directory below `AIX_<level>` or `VIOS_<level>` directories. Proprietary
 `.epkg.Z` packages continue to be placed under `aix_security_fixes/`.
+
+When an advisory has no exact level mapping but lists broad affected products
+(for example `AIX 7.2, 7.3` and `VIOS 4.1`), the script classifies the fix as
+`AIX_ALL` and/or `VIOS_ALL`. Nested `*installp*.tar` fix archives from the
+advisory fix table are copied, together with their `.sig` and `.4Ksig`
+signatures, into `installp/AIX_ALL/` and/or `installp/VIOS_ALL/`.
 
 The parser recognizes explicit `7200TL05SP13`/`7200-05-13` forms and common
 alphanumeric package prefixes such as `72...` and `73...`. It cannot infer the

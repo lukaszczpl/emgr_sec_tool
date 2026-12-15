@@ -5,6 +5,7 @@
 /extracted/
 /aix_security_fixes/
 /installp/
+/manifest/
 
 # Python caches
 __pycache__/

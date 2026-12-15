@@ -183,6 +183,28 @@ def manifest_name_for_package(package, archive_name=None):
     return f"manifest_{stem}.json"
 
 
+def find_existing_manifest(manifest_name, output_root):
+    candidates = []
+    for directory in (output_root, Path("aix_security_fixes"), Path("installp")):
+        if directory not in candidates:
+            candidates.append(directory)
+    for directory in candidates:
+        path = directory / manifest_name
+        if path.is_file():
+            return path
+    return None
+
+
+def write_manifest(directory, name, manifest):
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / name
+    path.write_text(
+        json.dumps(manifest, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    return path
+
+
 def manifest_directory_for_package(package_mappings, output_root, extracted_root):
     epkg_present = any(
         path.is_file() and path.name.lower().endswith(".epkg.z")
@@ -201,7 +223,7 @@ def manifest_directory_for_package(package_mappings, output_root, extracted_root
     if epkg_present or "FILESSET" not in sections:
         if epkg_present:
             return Path("aix_security_fixes")
-    if rte_present or sections == {"FILESSET"}:
+    if rte_present or sections == {"FILESSET"} or "INSTALLP" in sections:
         return Path("installp")
     return output_root
 
@@ -275,6 +297,42 @@ def parse_generic_fix_advisory(text):
     return mappings
 
 
+def parse_affected_products(text):
+    affected = {"AIX": [], "VIOS": []}
+    in_section = False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if re.match(r"^AFFECTED PRODUCTS AND VERSIONS:", stripped, re.IGNORECASE):
+            in_section = True
+            continue
+        if not in_section:
+            continue
+        if not stripped:
+            if affected["AIX"] or affected["VIOS"]:
+                break
+            continue
+        match = re.match(r"^(AIX|VIOS)\s+(.+)$", stripped, re.IGNORECASE)
+        if match:
+            product, versions = match.groups()
+            for version in re.findall(r"\d+\.\d+", versions):
+                if version not in affected[product.upper()]:
+                    affected[product.upper()].append(version)
+        elif affected["AIX"] or affected["VIOS"]:
+            break
+    return affected
+
+
+def parse_fix_table(text):
+    fixes = []
+    for line in text.splitlines():
+        match = re.match(r"^\S+\s+(\S+)\s+key_w_fix\b", line.strip())
+        if match:
+            fix = match.group(1)
+            if fix not in fixes:
+                fixes.append(fix)
+    return fixes
+
+
 def parse_vios_advisory(text):
     mappings = []
     in_vios_table = False
@@ -310,6 +368,12 @@ def classifications_from_advisory(text):
         classifications.add(f"VIOS_{mapping['level']}")
     classifications.update(f"AIX_{level}" for level in levels["AIX"])
     classifications.update(f"VIOS_{level}" for level in levels["VIOS"])
+    if not classifications:
+        affected = parse_affected_products(text)
+        if affected["AIX"]:
+            classifications.add("AIX_ALL")
+        if affected["VIOS"]:
+            classifications.add("VIOS_ALL")
     return sorted(classifications)
 
 
@@ -514,6 +578,48 @@ def distribute_generic_fix_archives(output_root, extracted_root, advisory_text):
                 "section": "FIX",
                 "targets": [target],
             })
+    return assigned
+
+
+def distribute_installp_archives(output_root, extracted_root, advisory_text):
+    if not advisory_text:
+        return []
+
+    affected = parse_affected_products(advisory_text)
+    targets = []
+    if affected["AIX"]:
+        targets.append("AIX_ALL")
+    if affected["VIOS"]:
+        targets.append("VIOS_ALL")
+    if not targets:
+        return []
+
+    fixes = [
+        fix for fix in parse_fix_table(advisory_text)
+        if "installp" in fix.lower()
+    ]
+    files = [path for path in extracted_root.rglob("*") if path.is_file()]
+    assigned = []
+    for fix in fixes:
+        source = next((path for path in files if path.name == fix), None)
+        if not source:
+            continue
+        for target in targets:
+            target_dir = output_root / target
+            target_dir.mkdir(parents=True, exist_ok=True)
+            for candidate in (
+                source,
+                source.with_name(source.name + ".sig"),
+                source.with_name(source.name + ".4Ksig"),
+            ):
+                if candidate.is_file():
+                    shutil.copy2(candidate, target_dir / candidate.name)
+        assigned.append({
+            "package": fix,
+            "apar": None,
+            "section": "INSTALLP",
+            "targets": targets,
+        })
     return assigned
 
 
@@ -770,9 +876,25 @@ def main(argv=None):
     downloads.mkdir(parents=True, exist_ok=True)
     extracts.mkdir(parents=True, exist_ok=True)
 
+    processed = 0
     for entry in matching:
         name = Path(entry["href"]).name
         if not name or name in (".", ".."):
+            continue
+        is_fix = is_fix_archive(name)
+        package_manifest_name = manifest_name_for_package(name, name) if is_fix else None
+        existing_manifest = (
+            find_existing_manifest(package_manifest_name, args.output)
+            if package_manifest_name
+            else None
+        )
+        if existing_manifest is not None:
+            print(f"{name}: skipped (manifest exists: {existing_manifest})")
+            manifest["files"].append({
+                "name": name,
+                "status": "skipped",
+                "manifest": str(existing_manifest),
+            })
             continue
         source_url = urllib.parse.urljoin(args.url, entry["href"])
         archive = downloads / name
@@ -841,7 +963,12 @@ def main(argv=None):
             archive_extract,
             advisory_text,
         )
-        manifest["files"].append({
+        package_mappings += distribute_installp_archives(
+            Path("installp"),
+            archive_extract,
+            advisory_text,
+        )
+        file_record = {
             "name": name,
             "url": source_url,
             "modified": entry["modified"].isoformat() if entry["modified"] else None,
@@ -855,27 +982,41 @@ def main(argv=None):
             "package_mappings": package_mappings,
             "status": "downloaded",
             "error": error,
-        })
+        }
+        manifest["files"].append(file_record)
+        package_manifest = {
+            "source": args.url,
+            "days": args.days,
+            "package": args.package,
+            "cutoff": cutoff.isoformat(),
+            "files": [file_record],
+        }
+        package_manifest_dir = manifest_directory_for_package(
+            package_mappings,
+            args.output,
+            archive_extract,
+        )
+        write_manifest(package_manifest_dir, package_manifest_name, package_manifest)
+        processed += 1
         print(f"{name}: {', '.join(sorted(classifications)) or 'UNCLASSIFIED'}")
 
-    manifest_name = "manifest.json"
     if args.package:
         archive_name = matching[0]["name"] if matching else None
         manifest_name = manifest_name_for_package(args.package, archive_name)
+        existing_manifest = find_existing_manifest(manifest_name, args.output)
+        if processed == 0 and existing_manifest is not None:
+            print(f"Processed 0 file(s). Manifest: {existing_manifest}")
+            return 0
         manifest_dir = manifest_directory_for_package(
-            package_mappings if matching else [],
+            package_mappings if processed else [],
             args.output,
-            archive_extract if matching else Path("."),
+            archive_extract if processed else Path("."),
         )
     else:
+        manifest_name = "manifest.json"
         manifest_dir = args.output
-    manifest_dir.mkdir(parents=True, exist_ok=True)
-    manifest_path = manifest_dir / manifest_name
-    manifest_path.write_text(
-        json.dumps(manifest, indent=2, ensure_ascii=False),
-        encoding="utf-8",
-    )
-    print(f"Processed {len(matching)} file(s). Manifest: {manifest_path}")
+    manifest_path = write_manifest(manifest_dir, manifest_name, manifest)
+    print(f"Processed {processed} file(s). Manifest: {manifest_path}")
     return 0
 
 
