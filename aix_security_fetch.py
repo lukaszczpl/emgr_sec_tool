@@ -1108,12 +1108,31 @@ def aggregate_latest_directories(base_dirs, product_filter=None):
                 continue
             highest = max(candidates, key=lambda directory: _version_key(directory.name))
             target_dir = base / target_name
-            if target_dir.exists():
-                shutil.rmtree(target_dir)
-            target_dir.mkdir(parents=True, exist_ok=True)
-            _copy_missing_files(highest, target_dir)
-            for aggregate_name in aggregate_names:
-                _copy_missing_files(base / aggregate_name, target_dir)
+            staging_dir = base / (target_name + ".staging")
+            backup_dir = base / (target_name + ".backup")
+            if staging_dir.exists():
+                shutil.rmtree(staging_dir)
+            if backup_dir.exists():
+                shutil.rmtree(backup_dir)
+            staging_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                _copy_missing_files(highest, staging_dir)
+                for aggregate_name in aggregate_names:
+                    _copy_missing_files(base / aggregate_name, staging_dir)
+                if target_dir.exists():
+                    target_dir.rename(backup_dir)
+                try:
+                    staging_dir.rename(target_dir)
+                except OSError:
+                    if backup_dir.exists() and not target_dir.exists():
+                        backup_dir.rename(target_dir)
+                    raise
+                if backup_dir.exists():
+                    shutil.rmtree(backup_dir)
+            except Exception:
+                if staging_dir.exists():
+                    shutil.rmtree(staging_dir)
+                raise
             created.append(target_dir)
     return created
 
@@ -1166,8 +1185,6 @@ def main(argv=None):
         parser.error(str(error))
     cutoff = datetime.now(timezone.utc) - timedelta(days=args.days)
     args.output.mkdir(parents=True, exist_ok=True)
-    cleanup_old_entries(Path("downloads"))
-    cleanup_old_entries(Path("extracted"))
 
     try:
         listing_html = fetch_text(args.url, args.timeout)
@@ -1211,6 +1228,8 @@ def main(argv=None):
 
     downloads = Path("downloads")
     extracts = Path("extracted")
+    cleanup_old_entries(downloads)
+    cleanup_old_entries(extracts)
     downloads.mkdir(parents=True, exist_ok=True)
     extracts.mkdir(parents=True, exist_ok=True)
 
