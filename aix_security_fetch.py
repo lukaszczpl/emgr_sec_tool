@@ -14,31 +14,46 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
-from html.parser import HTMLParser
 from pathlib import Path
 
 
 DEFAULT_URL = "https://aix.software.ibm.com/aix/efixes/security/"
 CHUNK_SIZE = 1024 * 1024
 
-
-class DirectoryParser(HTMLParser):
-    def __init__(self):
-        super().__init__()
-        self.rows = []
-        self._in_row = False
-        self._current = None
-
-    def handle_starttag(self, tag, attrs):
-        if tag == "a":
-            href = dict(attrs).get("href")
-            if href:
-                self._current = href
-
-    def handle_endtag(self, tag):
-        if tag == "a" and self._current:
-            self.rows.append(self._current)
-            self._current = None
+_LISTING_PATTERN = re.compile(
+    r'href="([^"]+)"[^>]*>([^<]+)</a>\s+'
+    r'(\d{4}-\d{2}-\d{2}[^\s<]*(?:\s+\d{2}:\d{2})?)',
+    re.IGNORECASE,
+)
+_ISO_DATE_PREFIX = re.compile(r"^\d{4}-\d{2}-\d{2}")
+_VERSION_PATTERNS = tuple(
+    re.compile(pattern, re.IGNORECASE)
+    for pattern in (
+        r"(7200)[-_]?(?:TL)?0*([0-9]{1,2})[-_]?(?:SP)?0*([0-9]{1,2})",
+        r"(7300)[-_]?(?:TL)?0*([0-9]{1,2})[-_]?(?:SP)?0*([0-9]{1,2})",
+        r"(7100)[-_]?(?:TL)?0*([0-9]{1,2})[-_]?(?:SP)?0*([0-9]{1,2})",
+    )
+)
+_EXPLICIT_VERSION_PATTERN = re.compile(
+    r"\b((?:7100|7200|7300)TL\d{1,2}SP\d{1,2})\b", re.IGNORECASE
+)
+_VERSION_PARTS_PATTERN = re.compile(r"(TL)(\d{1,2})(SP)(\d{1,2})")
+_PREFIX_PATTERNS = tuple(
+    (re.compile(pattern, re.IGNORECASE), label)
+    for pattern, label in (
+        (r"(?:^|/)72([a-zA-Z]|[0-9])", "AIX_7.2"),
+        (r"(?:^|/)73([a-zA-Z]|[0-9])", "AIX_7.3"),
+        (r"(?:^|/)71([a-zA-Z]|[0-9])", "AIX_7.1"),
+        (r"(?:^|/)61([a-zA-Z]|[0-9])", "AIX_6.1"),
+        (r"(?:^|/)53([a-zA-Z]|[0-9])", "AIX_5.3"),
+    )
+)
+_AIX_LEVEL_PATTERN = re.compile(r"(?<!\d)(7\.\d+\.\d+)(?:\.\d+)?(?!\d)")
+_VIOS_LEVEL_PATTERN = re.compile(r"(?<!\d)(4\.1\.\d+)(?:\.\d+)?(?!\d)")
+_APAR_PATTERN = re.compile(r"(IJ\d{5}|IZ\d{5})", re.IGNORECASE)
+_AUTHORITATIVE_CLASSIFICATION_PATTERN = re.compile(
+    r"^(?:AIX|VIOS)_\d+\.\d+(?:\.\d+)?$"
+)
 
 
 def build_parser():
@@ -116,24 +131,26 @@ def fetch_text(url, timeout):
 def parse_apache_listing(html_text):
     """Parse href, text and Apache-style date/size rows."""
     entries = []
-    pattern = re.compile(
-        r'href="([^"]+)"[^>]*>([^<]+)</a>\s+'
-        r'(\d{4}-\d{2}-\d{2}[^\s<]*(?:\s+\d{2}:\d{2})?)',
-        re.IGNORECASE,
-    )
-    for match in pattern.finditer(html_text):
+    for match in _LISTING_PATTERN.finditer(html_text):
         href = html.unescape(match.group(1))
         name = html.unescape(match.group(2)).strip()
         date_text = html.unescape(match.group(3)).strip()
         if not href or href.startswith("?") or href in ("../", "/"):
             continue
-        try:
-            modified = parsedate_to_datetime(date_text)
-        except (TypeError, ValueError, OverflowError):
+        modified = None
+        if _ISO_DATE_PREFIX.match(date_text):
             try:
                 modified = datetime.strptime(date_text, "%Y-%m-%d %H:%M")
             except ValueError:
                 modified = None
+        else:
+            try:
+                modified = parsedate_to_datetime(date_text)
+            except (TypeError, ValueError, OverflowError):
+                try:
+                    modified = datetime.strptime(date_text, "%Y-%m-%d %H:%M")
+                except ValueError:
+                    modified = None
         entries.append({
             "name": name,
             "href": href,
@@ -162,13 +179,13 @@ def package_stem(name):
 
 
 def find_package_entries(entries, package):
-    requested = package_stem(package.strip().strip("/"))
+    requested = package_stem(package.strip().strip("/")).lower()
+    prefix = requested + "."
     matches = []
     for entry in entries:
-        candidate = package_stem(entry["name"])
-        if candidate.lower() == requested.lower():
+        if package_stem(entry["name"]).lower() == requested:
             matches.append(entry)
-        elif entry["name"].lower().startswith(requested.lower() + "."):
+        elif entry["name"].lower().startswith(prefix):
             matches.append(entry)
     return matches
 
@@ -205,24 +222,29 @@ def write_manifest(directory, name, manifest):
     return path
 
 
-def manifest_directory_for_package(package_mappings, output_root, extracted_root):
-    epkg_present = any(
-        path.is_file() and path.name.lower().endswith(".epkg.z")
-        for path in extracted_root.rglob("*")
-    )
-    rte_present = any(
-        path.is_file() and ".rte." in path.name.lower()
-        for path in extracted_root.rglob("*")
-    )
+def _index_extracted_files(extracted_root):
+    index = {}
+    for path in extracted_root.rglob("*"):
+        if path.is_file():
+            index.setdefault(path.name, path)
+    return index
+
+
+def manifest_directory_for_package(
+    package_mappings, output_root, extracted_root, file_index=None
+):
+    if file_index is None:
+        file_index = _index_extracted_files(extracted_root)
+    epkg_present = any(name.lower().endswith(".epkg.z") for name in file_index)
+    rte_present = any(".rte." in name.lower() for name in file_index)
     sections = {
         mapping.get("section")
         for mapping in package_mappings
         if isinstance(mapping, dict)
     }
 
-    if epkg_present or "FILESSET" not in sections:
-        if epkg_present:
-            return Path("aix_security_fixes")
+    if epkg_present:
+        return Path("aix_security_fixes")
     if rte_present or sections == {"FILESSET"} or "INSTALLP" in sections:
         return Path("installp")
     return output_root
@@ -355,44 +377,55 @@ def parse_vios_advisory(text):
     return mappings
 
 
-def classifications_from_advisory(text):
-    classifications = {
-        f"AIX_{mapping['level']}"
-        for mapping in parse_aix_advisory(text)
+def parse_advisory_levels(text):
+    return {
+        "AIX": sorted(set(_AIX_LEVEL_PATTERN.findall(text))),
+        "VIOS": sorted(set(_VIOS_LEVEL_PATTERN.findall(text))),
     }
-    levels = parse_advisory_levels(text)
-    generic = parse_generic_fix_advisory(text)
-    for mapping in generic["AIX"]:
+
+
+def _parse_advisory(text):
+    if not text:
+        return {
+            "aix": [],
+            "vios": [],
+            "generic": {"AIX": [], "VIOS": []},
+            "levels": {"AIX": [], "VIOS": []},
+            "affected": {"AIX": [], "VIOS": []},
+            "fix_table": [],
+            "apar_mappings": [],
+        }
+    return {
+        "aix": parse_aix_advisory(text),
+        "vios": parse_vios_advisory(text),
+        "generic": parse_generic_fix_advisory(text),
+        "levels": parse_advisory_levels(text),
+        "affected": parse_affected_products(text),
+        "fix_table": parse_fix_table(text),
+        "apar_mappings": parse_apar_package_mappings(text),
+    }
+
+
+def _classifications_from_parsed_advisory(parsed):
+    classifications = {
+        f"AIX_{mapping['level']}" for mapping in parsed["aix"]
+    }
+    for mapping in parsed["generic"]["AIX"]:
         classifications.add(f"AIX_{mapping['level']}")
-    for mapping in generic["VIOS"]:
+    for mapping in parsed["generic"]["VIOS"]:
         classifications.add(f"VIOS_{mapping['level']}")
-    classifications.update(f"AIX_{level}" for level in levels["AIX"])
-    classifications.update(f"VIOS_{level}" for level in levels["VIOS"])
+    classifications.update(f"AIX_{level}" for level in parsed["levels"]["AIX"])
+    classifications.update(f"VIOS_{level}" for level in parsed["levels"]["VIOS"])
     if not classifications:
-        affected = parse_affected_products(text)
-        if affected["AIX"]:
+        if parsed["affected"]["AIX"]:
             classifications.add("AIX_ALL")
-        if affected["VIOS"]:
+        if parsed["affected"]["VIOS"]:
             classifications.add("VIOS_ALL")
     return sorted(classifications)
 
 
-def parse_advisory_levels(text):
-    aix_levels = set()
-    vios_levels = set()
-
-    aix_pattern = re.compile(r"(?<!\d)(7\.\d+\.\d+)(?:\.\d+)?(?!\d)")
-    vios_pattern = re.compile(r"(?<!\d)(4\.1\.\d+)(?:\.\d+)?(?!\d)")
-
-    for level in aix_pattern.findall(text):
-        aix_levels.add(level)
-    for level in vios_pattern.findall(text):
-        vios_levels.add(level)
-
-    return {
-        "AIX": sorted(aix_levels),
-        "VIOS": sorted(vios_levels),
-    }
+def classifications_from_advisory(text):
+    return _classifications_from_parsed_advisory(_parse_advisory(text))
 
 
 def parse_apar_package_mappings(text):
@@ -459,24 +492,29 @@ def parse_apar_package_mappings(text):
     return [mappings[key] for key in sorted(mappings)]
 
 
-def distribute_aggregate_packages(output_root, extracted_root, advisory_text):
+def distribute_aggregate_packages(
+    output_root, extracted_root, advisory_text, file_index=None, parsed_advisory=None
+):
     if not advisory_text:
         return []
 
-    mappings = parse_apar_package_mappings(advisory_text)
+    if parsed_advisory is None:
+        parsed_advisory = _parse_advisory(advisory_text)
+    mappings_by_apar = {
+        item["apar"]: item for item in parsed_advisory["apar_mappings"]
+    }
+    if file_index is None:
+        file_index = _index_extracted_files(extracted_root)
     assigned = []
-    for package in extracted_root.rglob("*"):
-        if not package.is_file() or not package.name.lower().endswith(".epkg.z"):
+    for package in file_index.values():
+        if not package.name.lower().endswith(".epkg.z"):
             continue
 
-        apar_match = re.search(r"(IJ\d{5}|IZ\d{5})", package.name, re.IGNORECASE)
+        apar_match = _APAR_PATTERN.search(package.name)
         if not apar_match:
             continue
         apar = apar_match.group(1).upper()
-        mapping = next(
-            (item for item in mappings if item["apar"] == apar),
-            None,
-        )
+        mapping = mappings_by_apar.get(apar)
         if not mapping:
             continue
 
@@ -505,29 +543,28 @@ def distribute_aggregate_packages(output_root, extracted_root, advisory_text):
     return assigned
 
 
-def distribute_simple_fix_packages(output_root, extracted_root, advisory_text):
+def distribute_simple_fix_packages(
+    output_root, extracted_root, advisory_text, file_index=None, parsed_advisory=None
+):
     if not advisory_text:
         return []
 
+    if parsed_advisory is None:
+        parsed_advisory = _parse_advisory(advisory_text)
     mappings = [
         {"target_prefix": "AIX", **mapping}
-        for mapping in parse_aix_advisory(advisory_text)
+        for mapping in parsed_advisory["aix"]
     ] + [
         {"target_prefix": "VIOS", **mapping}
-        for mapping in parse_vios_advisory(advisory_text)
+        for mapping in parsed_advisory["vios"]
     ]
     assigned = []
 
-    files = [
-        path for path in extracted_root.rglob("*")
-        if path.is_file()
-    ]
+    if file_index is None:
+        file_index = _index_extracted_files(extracted_root)
     for mapping in mappings:
         fix = mapping["fix"]
-        source = next(
-            (path for path in files if path.name == fix),
-            None,
-        )
+        source = file_index.get(fix)
         if not source:
             continue
 
@@ -551,15 +588,20 @@ def distribute_simple_fix_packages(output_root, extracted_root, advisory_text):
     return assigned
 
 
-def distribute_generic_fix_archives(output_root, extracted_root, advisory_text):
-    generic = parse_generic_fix_advisory(advisory_text) if advisory_text else {"AIX": [], "VIOS": []}
+def distribute_generic_fix_archives(
+    output_root, extracted_root, advisory_text, file_index=None, parsed_advisory=None
+):
+    if parsed_advisory is None:
+        parsed_advisory = _parse_advisory(advisory_text)
+    generic = parsed_advisory["generic"]
     assigned = []
-    files = [path for path in extracted_root.rglob("*") if path.is_file()]
+    if file_index is None:
+        file_index = _index_extracted_files(extracted_root)
 
     for product in ("AIX", "VIOS"):
         for mapping in generic[product]:
             fix = mapping["fix"]
-            source = next((path for path in files if path.name == fix), None)
+            source = file_index.get(fix)
             if not source:
                 continue
             target = f"{product}_{mapping['level']}"
@@ -581,11 +623,15 @@ def distribute_generic_fix_archives(output_root, extracted_root, advisory_text):
     return assigned
 
 
-def distribute_installp_archives(output_root, extracted_root, advisory_text):
+def distribute_installp_archives(
+    output_root, extracted_root, advisory_text, file_index=None, parsed_advisory=None
+):
     if not advisory_text:
         return []
 
-    affected = parse_affected_products(advisory_text)
+    if parsed_advisory is None:
+        parsed_advisory = _parse_advisory(advisory_text)
+    affected = parsed_advisory["affected"]
     targets = []
     if affected["AIX"]:
         targets.append("AIX_ALL")
@@ -595,13 +641,14 @@ def distribute_installp_archives(output_root, extracted_root, advisory_text):
         return []
 
     fixes = [
-        fix for fix in parse_fix_table(advisory_text)
+        fix for fix in parsed_advisory["fix_table"]
         if "installp" in fix.lower()
     ]
-    files = [path for path in extracted_root.rglob("*") if path.is_file()]
+    if file_index is None:
+        file_index = _index_extracted_files(extracted_root)
     assigned = []
     for fix in fixes:
-        source = next((path for path in files if path.name == fix), None)
+        source = file_index.get(fix)
         if not source:
             continue
         for target in targets:
@@ -626,28 +673,18 @@ def distribute_installp_archives(output_root, extracted_root, advisory_text):
 def normalize_version(text):
     text = text.replace(" ", "")
 
-    patterns = (
-        r"(7200)[-_]?(?:TL)?0*([0-9]{1,2})[-_]?(?:SP)?0*([0-9]{1,2})",
-        r"(7300)[-_]?(?:TL)?0*([0-9]{1,2})[-_]?(?:SP)?0*([0-9]{1,2})",
-        r"(7100)[-_]?(?:TL)?0*([0-9]{1,2})[-_]?(?:SP)?0*([0-9]{1,2})",
-    )
-    for pattern in patterns:
-        match = re.search(pattern, text, re.IGNORECASE)
+    for pattern in _VERSION_PATTERNS:
+        match = pattern.search(text)
         if match:
             release, tl, sp = match.groups()
             if int(tl) == 0:
                 return None
             return f"{release}TL{int(tl):02d}SP{int(sp):02d}"
 
-    explicit = re.search(
-        r"\b((?:7100|7200|7300)TL\d{1,2}SP\d{1,2})\b",
-        text,
-        re.IGNORECASE,
-    )
+    explicit = _EXPLICIT_VERSION_PATTERN.search(text)
     if explicit:
         value = explicit.group(1).upper()
-        return re.sub(
-            r"(TL)(\d{1,2})(SP)(\d{1,2})",
+        return _VERSION_PARTS_PATTERN.sub(
             lambda m: f"{m.group(1)}{int(m.group(2)):02d}"
                       f"{m.group(3)}{int(m.group(4)):02d}",
             value,
@@ -663,33 +700,28 @@ def classify_text(text, filename=""):
     if version:
         versions.add(version)
 
-    prefix_patterns = (
-        (r"(?:^|/)72([a-zA-Z]|[0-9])", "AIX_7.2"),
-        (r"(?:^|/)73([a-zA-Z]|[0-9])", "AIX_7.3"),
-        (r"(?:^|/)71([a-zA-Z]|[0-9])", "AIX_7.1"),
-        (r"(?:^|/)61([a-zA-Z]|[0-9])", "AIX_6.1"),
-        (r"(?:^|/)53([a-zA-Z]|[0-9])", "AIX_5.3"),
-    )
-    for pattern, label in prefix_patterns:
-        if re.search(pattern, combined, re.IGNORECASE):
+    for pattern, label in _PREFIX_PATTERNS:
+        if pattern.search(combined):
             versions.add(label)
 
     return sorted(versions)
 
 
-def safe_destination(root, name):
+def safe_destination(root, name, resolved_root=None):
     destination = (root / name).resolve()
-    root = root.resolve()
-    if destination != root and root not in destination.parents:
+    if resolved_root is None:
+        resolved_root = root.resolve()
+    if destination != resolved_root and resolved_root not in destination.parents:
         raise ValueError(f"unsafe archive path: {name}")
     return destination
 
 
 def extract_tar(archive, destination):
     destination.mkdir(parents=True, exist_ok=True)
+    resolved_destination = destination.resolve()
     with tarfile.open(archive, mode="r:*") as tar:
-        for member in tar.getmembers():
-            member_path = safe_destination(destination, member.name)
+        for member in tar:
+            safe_destination(destination, member.name, resolved_destination)
             if member.issym() or member.islnk() or member.isdev():
                 raise ValueError(f"unsafe archive member: {member.name}")
             tar.extract(member, destination, filter="data")
@@ -717,42 +749,36 @@ def decompress_dot_z(source, destination):
     return False
 
 
-def inspect_archive(archive, extract_root, advisory_text=None):
-    classifications = set()
-    classifications.update(classify_text("", archive.name))
-    if advisory_text:
-        classifications.update(classifications_from_advisory(advisory_text))
-        classifications.update(classify_text(advisory_text, "advisory.asc"))
-
+def extract_archive(archive, extract_root):
     if archive.name.lower().endswith(".tar"):
         try:
             extract_tar(archive, extract_root)
         except (tarfile.TarError, OSError, ValueError) as error:
-            return sorted(classifications), f"not extracted: {error}"
+            return f"not extracted: {error}"
     elif archive.name.lower().endswith(".tar.z"):
         with tempfile.TemporaryDirectory() as temporary:
             decompressed = Path(temporary) / "archive.tar"
             if not decompress_dot_z(archive, decompressed):
-                return sorted(classifications), "not extracted: no .Z decompressor available"
+                return "not extracted: no .Z decompressor available"
             try:
                 extract_tar(decompressed, extract_root)
             except (tarfile.TarError, OSError, ValueError) as error:
-                return sorted(classifications), f"not extracted: {error}"
+                return f"not extracted: {error}"
     else:
-        return sorted(classifications), "downloaded; archive format not unpacked"
+        return "downloaded; archive format not unpacked"
 
-    for extracted in extract_root.rglob("*"):
+    pending = list(extract_root.rglob("*"))
+    index = 0
+    while index < len(pending):
+        extracted = pending[index]
+        index += 1
         if not extracted.is_file():
             continue
-        classifications.update(classify_text("", extracted.name))
-
+        nested_root = None
         if extracted.name.lower().endswith(".tar"):
             try:
                 nested_root = extracted.parent / (extracted.name + ".contents")
                 extract_tar(extracted, nested_root)
-                for nested in nested_root.rglob("*"):
-                    if nested.is_file():
-                        classifications.update(classify_text("", nested.name))
             except (tarfile.TarError, OSError, ValueError) as error:
                 error = f"{error}; outer archive remains extracted"
         elif extracted.name.lower().endswith(".tar.z"):
@@ -764,22 +790,63 @@ def inspect_archive(archive, extract_root, advisory_text=None):
                         extract_tar(decompressed, nested_root)
             except (tarfile.TarError, OSError, ValueError) as error:
                 error = f"{error}; nested .tar.Z remains compressed"
+        if nested_root is not None and nested_root.is_dir():
+            pending.extend(nested_root.rglob("*"))
+    return None
+
+
+def classify_extracted_archive(
+    archive, extract_root, advisory_text=None, parsed_advisory=None
+):
+    classifications = set(classify_text("", archive.name))
+    if parsed_advisory is None:
+        parsed_advisory = _parse_advisory(advisory_text)
+    if advisory_text:
+        classifications.update(
+            _classifications_from_parsed_advisory(parsed_advisory)
+        )
+        classifications.update(classify_text(advisory_text, "advisory.asc"))
+
+    for extracted in extract_root.rglob("*"):
+        if not extracted.is_file():
+            continue
+        classifications.update(classify_text("", extracted.name))
         if extracted.suffix.lower() in (".txt", ".asc", ".readme"):
             try:
                 text = extracted.read_text(encoding="utf-8", errors="replace")
             except OSError:
                 continue
             classifications.update(classify_text(text, extracted.name))
+
     if advisory_text:
-        authoritative = set(classifications_from_advisory(advisory_text))
+        authoritative = set(
+            _classifications_from_parsed_advisory(parsed_advisory)
+        )
         if authoritative:
             classifications = {
                 classification
                 for classification in classifications
-                if not re.match(r"^(?:AIX|VIOS)_\d+\.\d+(?:\.\d+)?$", classification)
+                if not _AUTHORITATIVE_CLASSIFICATION_PATTERN.match(classification)
             }
             classifications.update(authoritative)
-    return sorted(classifications), None
+    return sorted(classifications)
+
+
+def inspect_archive(archive, extract_root, advisory_text=None):
+    classifications = set(classify_text("", archive.name))
+    parsed_advisory = _parse_advisory(advisory_text)
+    if advisory_text:
+        classifications.update(
+            _classifications_from_parsed_advisory(parsed_advisory)
+        )
+        classifications.update(classify_text(advisory_text, "advisory.asc"))
+
+    error = extract_archive(archive, extract_root)
+    if error is not None:
+        return sorted(classifications), error
+    return classify_extracted_archive(
+        archive, extract_root, advisory_text, parsed_advisory
+    ), None
 
 
 def find_embedded_advisory(extracted_root):
@@ -834,14 +901,8 @@ def main(argv=None):
     entries = parse_apache_listing(listing_html)
     matching = []
     if args.package:
-        matching = find_package_entries(entries, args.package)
         matching = [
-            entry for entry in matching
-            if is_fix_archive(entry["name"])
-            or entry["name"].lower().endswith(".asc")
-        ]
-        matching = [
-            entry for entry in matching
+            entry for entry in find_package_entries(entries, args.package)
             if entry["name"].lower().endswith((".tar", ".tar.z"))
         ]
     else:
@@ -910,14 +971,16 @@ def main(argv=None):
             continue
 
         advisory_text = None
+        parsed_advisory = _parse_advisory(None)
         advisory_name = advisory_name_for_archive(name)
         if advisory_name:
             advisory_url = urllib.parse.urljoin(args.url, advisory_name)
             try:
-                advisory_text = fetch_text(advisory_url, args.timeout)
-                if not parse_aix_advisory(advisory_text) and not parse_generic_fix_advisory(advisory_text)["AIX"]:
-                    advisory_text = None
-                else:
+                candidate_advisory = fetch_text(advisory_url, args.timeout)
+                candidate_parsed = _parse_advisory(candidate_advisory)
+                if candidate_parsed["aix"] or candidate_parsed["generic"]["AIX"]:
+                    advisory_text = candidate_advisory
+                    parsed_advisory = candidate_parsed
                     advisory_file = downloads / advisory_name
                     advisory_file.write_text(advisory_text, encoding="utf-8")
             except Exception as error:
@@ -927,46 +990,59 @@ def main(argv=None):
                 )
 
         archive_extract = extracts / name
-        classifications, error = inspect_archive(
-            archive,
-            archive_extract,
-            advisory_text,
-        )
+        error = extract_archive(archive, archive_extract)
         advisory_source = advisory_name if advisory_text is not None else None
         if advisory_text is None:
             embedded_advisory = find_embedded_advisory(archive_extract)
             if embedded_advisory:
                 advisory_text = embedded_advisory
+                parsed_advisory = _parse_advisory(advisory_text)
                 advisory_source = "Advisory.asc (inside tar)"
-                classifications, error = inspect_archive(
-                    archive,
-                    archive_extract,
-                    advisory_text,
-                )
                 (downloads / "Advisory.asc").write_text(
                     advisory_text,
                     encoding="utf-8",
                 )
+        if error is None:
+            classifications = classify_extracted_archive(
+                archive, archive_extract, advisory_text, parsed_advisory
+            )
+        else:
+            classifications = set(classify_text("", archive.name))
+            if advisory_text:
+                classifications.update(
+                    _classifications_from_parsed_advisory(parsed_advisory)
+                )
+                classifications.update(classify_text(advisory_text, "advisory.asc"))
+            classifications = sorted(classifications)
+        file_index = _index_extracted_files(archive_extract)
         copy_download(archive, args.output, classifications)
         package_mappings = distribute_aggregate_packages(
             args.output,
             archive_extract,
             advisory_text,
+            file_index,
+            parsed_advisory,
         )
         package_mappings += distribute_simple_fix_packages(
             Path("installp"),
             archive_extract,
             advisory_text,
+            file_index,
+            parsed_advisory,
         )
         package_mappings += distribute_generic_fix_archives(
             Path("aix_security_fixes"),
             archive_extract,
             advisory_text,
+            file_index,
+            parsed_advisory,
         )
         package_mappings += distribute_installp_archives(
             Path("installp"),
             archive_extract,
             advisory_text,
+            file_index,
+            parsed_advisory,
         )
         file_record = {
             "name": name,
@@ -974,11 +1050,8 @@ def main(argv=None):
             "modified": entry["modified"].isoformat() if entry["modified"] else None,
             "classifications": classifications,
             "advisory": advisory_source,
-            "aix_mappings": parse_aix_advisory(advisory_text) if advisory_text else [],
-            "advisory_levels": parse_advisory_levels(advisory_text) if advisory_text else {
-                "AIX": [],
-                "VIOS": [],
-            },
+            "aix_mappings": parsed_advisory["aix"],
+            "advisory_levels": parsed_advisory["levels"],
             "package_mappings": package_mappings,
             "status": "downloaded",
             "error": error,
@@ -995,6 +1068,7 @@ def main(argv=None):
             package_mappings,
             args.output,
             archive_extract,
+            file_index,
         )
         write_manifest(package_manifest_dir, package_manifest_name, package_manifest)
         processed += 1
@@ -1011,6 +1085,7 @@ def main(argv=None):
             package_mappings if processed else [],
             args.output,
             archive_extract if processed else Path("."),
+            file_index if processed else None,
         )
     else:
         manifest_name = "manifest.json"
