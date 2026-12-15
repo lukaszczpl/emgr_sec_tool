@@ -56,6 +56,19 @@ Use another listing URL:
 python3 aix_security_fetch.py --days 30 --url https://aix.software.ibm.com/aix/efixes/security/
 ```
 
+Only unpack and distribute AIX packages (skip VIOS nested archives and
+directories):
+
+```sh
+python3 aix_security_fetch.py --days 30 --filter AIX
+```
+
+Select both products explicitly:
+
+```sh
+python3 aix_security_fetch.py --days 30 --filter AIX,VIOS
+```
+
 ## Command-Line Parameters
 
 - `-d`, `--days DAYS`: positive number of days used as the modification-date
@@ -67,6 +80,8 @@ python3 aix_security_fetch.py --days 30 --url https://aix.software.ibm.com/aix/e
 - `-u`, `--url URL`: IBM AIX security fixes directory URL
 - `--dry-run`: list matching entries without downloading or unpacking
 - `--include-all`: include every listing entry instead of fix archives only
+- `--filter PRODUCT`: only unpack and distribute packages for `AIX` or `VIOS`;
+  repeat or comma-separate to select both
 - `--timeout SECONDS`: HTTP timeout; default: `60`
 - `-h`, `--help`: print command help
 

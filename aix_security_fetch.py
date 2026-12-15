@@ -99,6 +99,15 @@ def build_parser():
         help="Download every file in the listing instead of only fix archives.",
     )
     parser.add_argument(
+        "--filter",
+        action="append",
+        metavar="PRODUCT",
+        help=(
+            "Only unpack and distribute packages for the selected product "
+            "(AIX or VIOS). Repeat or comma-separate to select both."
+        ),
+    )
+    parser.add_argument(
         "--timeout",
         type=positive_int,
         default=60,
@@ -116,6 +125,57 @@ def positive_int(value):
     if result < 1:
         raise argparse.ArgumentTypeError("must be greater than zero")
     return result
+
+
+def parse_product_filter(values):
+    if not values:
+        return None
+    selected = set()
+    for value in values:
+        for part in value.split(","):
+            product = part.strip().upper()
+            if not product:
+                continue
+            if product not in ("AIX", "VIOS"):
+                raise ValueError(f"unsupported product filter: {part.strip()}")
+            selected.add(product)
+    return selected or None
+
+
+def classification_matches_filter(classification, product_filter):
+    if not product_filter:
+        return True
+    prefix = classification.split("_", 1)[0].upper()
+    return prefix in product_filter
+
+
+def _nested_archive_relevant(archive, parsed_advisory, product_filter):
+    if not product_filter or not parsed_advisory:
+        return True
+    mappings_by_apar = {
+        item["apar"]: item for item in parsed_advisory.get("apar_mappings", [])
+    }
+    if not mappings_by_apar:
+        return True
+    try:
+        with tarfile.open(archive, mode="r:*") as tar:
+            names = tar.getnames()
+    except (tarfile.TarError, OSError):
+        return True
+    found_apar = False
+    for name in names:
+        match = _APAR_PATTERN.search(name)
+        if not match:
+            continue
+        found_apar = True
+        mapping = mappings_by_apar.get(match.group(1).upper())
+        if not mapping:
+            return True
+        if "AIX" in product_filter and mapping.get("aix"):
+            return True
+        if "VIOS" in product_filter and mapping.get("vios"):
+            return True
+    return not found_apar
 
 
 def fetch_text(url, timeout):
@@ -526,7 +586,8 @@ def parse_apar_package_mappings(text):
 
 
 def distribute_aggregate_packages(
-    output_root, extracted_root, advisory_text, file_index=None, parsed_advisory=None
+    output_root, extracted_root, advisory_text, file_index=None,
+    parsed_advisory=None, product_filter=None,
 ):
     if not advisory_text:
         return []
@@ -556,6 +617,13 @@ def distribute_aggregate_packages(
         ] + [
             f"VIOS_{level}" for level in mapping["vios"]
         ]
+        if product_filter:
+            targets = [
+                target for target in targets
+                if classification_matches_filter(target, product_filter)
+            ]
+        if not targets:
+            continue
         for target in targets:
             target_dir = output_root / target
             target_dir.mkdir(parents=True, exist_ok=True)
@@ -577,7 +645,8 @@ def distribute_aggregate_packages(
 
 
 def distribute_simple_fix_packages(
-    output_root, extracted_root, advisory_text, file_index=None, parsed_advisory=None
+    output_root, extracted_root, advisory_text, file_index=None,
+    parsed_advisory=None, product_filter=None,
 ):
     if not advisory_text:
         return []
@@ -596,6 +665,8 @@ def distribute_simple_fix_packages(
     if file_index is None:
         file_index = _index_extracted_files(extracted_root)
     for mapping in mappings:
+        if product_filter and mapping["target_prefix"] not in product_filter:
+            continue
         fix = mapping["fix"]
         source = file_index.get(fix)
         if not source:
@@ -626,7 +697,8 @@ def distribute_simple_fix_packages(
 
 
 def distribute_generic_fix_archives(
-    output_root, extracted_root, advisory_text, file_index=None, parsed_advisory=None
+    output_root, extracted_root, advisory_text, file_index=None,
+    parsed_advisory=None, product_filter=None,
 ):
     if parsed_advisory is None:
         parsed_advisory = _parse_advisory(advisory_text)
@@ -636,6 +708,8 @@ def distribute_generic_fix_archives(
         file_index = _index_extracted_files(extracted_root)
 
     for product in ("AIX", "VIOS"):
+        if product_filter and product not in product_filter:
+            continue
         for mapping in generic[product]:
             fix = mapping["fix"]
             source = file_index.get(fix)
@@ -661,7 +735,8 @@ def distribute_generic_fix_archives(
 
 
 def distribute_installp_archives(
-    output_root, extracted_root, advisory_text, file_index=None, parsed_advisory=None
+    output_root, extracted_root, advisory_text, file_index=None,
+    parsed_advisory=None, product_filter=None,
 ):
     if not advisory_text:
         return []
@@ -674,6 +749,11 @@ def distribute_installp_archives(
         targets.append("AIX_ALL")
     if affected["VIOS"]:
         targets.append("VIOS_ALL")
+    if product_filter:
+        targets = [
+            target for target in targets
+            if classification_matches_filter(target, product_filter)
+        ]
     if not targets:
         return []
 
@@ -786,7 +866,7 @@ def decompress_dot_z(source, destination):
     return False
 
 
-def extract_archive(archive, extract_root):
+def extract_archive(archive, extract_root, product_filter=None, parsed_advisory=None):
     if archive.name.lower().endswith(".tar"):
         try:
             extract_tar(archive, extract_root)
@@ -814,6 +894,10 @@ def extract_archive(archive, extract_root):
             continue
         nested_root = None
         if extracted.name.lower().endswith(".tar"):
+            if not _nested_archive_relevant(
+                extracted, parsed_advisory, product_filter
+            ):
+                continue
             try:
                 nested_root = extracted.parent / (extracted.name + ".contents")
                 extract_tar(extracted, nested_root)
@@ -823,6 +907,10 @@ def extract_archive(archive, extract_root):
                     "outer archive remains extracted"
                 )
         elif extracted.name.lower().endswith(".tar.z"):
+            if not _nested_archive_relevant(
+                extracted, parsed_advisory, product_filter
+            ):
+                continue
             try:
                 nested_root = extracted.parent / (extracted.name + ".contents")
                 with tempfile.TemporaryDirectory() as temporary:
@@ -847,7 +935,8 @@ def extract_archive(archive, extract_root):
 
 
 def classify_extracted_archive(
-    archive, extract_root, advisory_text=None, parsed_advisory=None
+    archive, extract_root, advisory_text=None, parsed_advisory=None,
+    product_filter=None,
 ):
     classifications = set(classify_text("", archive.name))
     if parsed_advisory is None:
@@ -880,10 +969,16 @@ def classify_extracted_archive(
                 if not _AUTHORITATIVE_CLASSIFICATION_PATTERN.match(classification)
             }
             classifications.update(authoritative)
+    if product_filter:
+        classifications = {
+            classification
+            for classification in classifications
+            if classification_matches_filter(classification, product_filter)
+        }
     return sorted(classifications)
 
 
-def inspect_archive(archive, extract_root, advisory_text=None):
+def inspect_archive(archive, extract_root, advisory_text=None, product_filter=None):
     classifications = set(classify_text("", archive.name))
     parsed_advisory = _parse_advisory(advisory_text)
     if advisory_text:
@@ -892,11 +987,13 @@ def inspect_archive(archive, extract_root, advisory_text=None):
         )
         classifications.update(classify_text(advisory_text, "advisory.asc"))
 
-    error = extract_archive(archive, extract_root)
+    error = extract_archive(
+        archive, extract_root, product_filter, parsed_advisory
+    )
     if error is not None and not extract_root.is_dir():
         return sorted(classifications), error
     return classify_extracted_archive(
-        archive, extract_root, advisory_text, parsed_advisory
+        archive, extract_root, advisory_text, parsed_advisory, product_filter
     ), error
 
 
@@ -940,6 +1037,10 @@ def main(argv=None):
         return 0
 
     args = parser.parse_args(argv)
+    try:
+        product_filter = parse_product_filter(args.filter)
+    except ValueError as error:
+        parser.error(str(error))
     cutoff = datetime.now(timezone.utc) - timedelta(days=args.days)
     args.output.mkdir(parents=True, exist_ok=True)
 
@@ -1058,7 +1159,9 @@ def main(argv=None):
                 )
 
         archive_extract = extracts / name
-        error = extract_archive(archive, archive_extract)
+        error = extract_archive(
+            archive, archive_extract, product_filter, parsed_advisory
+        )
         advisory_source = advisory_name if advisory_text is not None else None
         if advisory_text is None:
             embedded_advisory = find_embedded_advisory(archive_extract)
@@ -1072,7 +1175,8 @@ def main(argv=None):
                 )
         if error is None or archive_extract.is_dir():
             classifications = classify_extracted_archive(
-                archive, archive_extract, advisory_text, parsed_advisory
+                archive, archive_extract, advisory_text, parsed_advisory,
+                product_filter,
             )
         else:
             classifications = set(classify_text("", archive.name))
@@ -1081,6 +1185,12 @@ def main(argv=None):
                     _classifications_from_parsed_advisory(parsed_advisory)
                 )
                 classifications.update(classify_text(advisory_text, "advisory.asc"))
+            if product_filter:
+                classifications = {
+                    classification
+                    for classification in classifications
+                    if classification_matches_filter(classification, product_filter)
+                }
             classifications = sorted(classifications)
         file_index = _index_extracted_files(archive_extract)
         copy_download(archive, args.output, classifications)
@@ -1090,6 +1200,7 @@ def main(argv=None):
             advisory_text,
             file_index,
             parsed_advisory,
+            product_filter,
         )
         package_mappings += distribute_simple_fix_packages(
             Path("installp"),
@@ -1097,6 +1208,7 @@ def main(argv=None):
             advisory_text,
             file_index,
             parsed_advisory,
+            product_filter,
         )
         package_mappings += distribute_generic_fix_archives(
             Path("emgr"),
@@ -1104,6 +1216,7 @@ def main(argv=None):
             advisory_text,
             file_index,
             parsed_advisory,
+            product_filter,
         )
         package_mappings += distribute_installp_archives(
             Path("installp"),
@@ -1111,6 +1224,7 @@ def main(argv=None):
             advisory_text,
             file_index,
             parsed_advisory,
+            product_filter,
         )
         file_record = {
             "name": name,

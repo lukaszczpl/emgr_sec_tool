@@ -80,6 +80,8 @@ same exact AIX or VIOS directory.
   they were unpacked.
 - Signature and advisory files are not fix archives unless `--include-all` is
   explicitly used.
+- `--filter AIX` / `--filter VIOS` limits nested archive extraction,
+  classification and package distribution to the selected product(s).
 
 ## Validation
 
