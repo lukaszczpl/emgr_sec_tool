@@ -1099,6 +1099,50 @@ def _copy_missing_files(source_dir, target_dir):
     return copied
 
 
+def _package_version_identity(name):
+    lower = name.lower()
+    stem = name
+    for suffix in (".tar.z", ".tar", ".epkg.z"):
+        if lower.endswith(suffix):
+            stem = name[:-len(suffix)]
+            break
+    match = re.match(r"^(.*?)[._-]?(\d+(?:\.\d+)+)$", stem)
+    if not match:
+        return None
+    base, version = match.groups()
+    parts = version.split(".")
+    branch = ".".join(parts[:2])
+    return base, branch, tuple(int(part) for part in parts)
+
+
+def _prune_older_versions(directory):
+    if not directory.is_dir():
+        return 0
+    newest = {}
+    for path in directory.iterdir():
+        if not path.is_file():
+            continue
+        identity = _package_version_identity(path.name)
+        if identity is None:
+            continue
+        base, branch, version = identity
+        key = (base, branch)
+        current = newest.get(key)
+        if current is None or version > current[0]:
+            newest[key] = (version, path)
+    keep = {path for _, path in newest.values()}
+    removed = 0
+    for path in list(directory.iterdir()):
+        if not path.is_file():
+            continue
+        if _package_version_identity(path.name) is None:
+            continue
+        if path not in keep:
+            path.unlink()
+            removed += 1
+    return removed
+
+
 def aggregate_latest_directories(base_dirs, product_filter=None):
     groups = (
         ("AIX", "7.2", "AIX7.2_Latest", ("AIX_ALL", "AIX_7.2")),
@@ -1137,16 +1181,30 @@ def aggregate_latest_directories(base_dirs, product_filter=None):
                 _copy_missing_files(highest, staging_dir)
                 for aggregate_name in aggregate_names:
                     _copy_missing_files(base / aggregate_name, staging_dir)
-                if target_dir.exists():
-                    target_dir.rename(backup_dir)
+                _prune_older_versions(staging_dir)
                 try:
-                    staging_dir.rename(target_dir)
-                except OSError:
-                    if backup_dir.exists() and not target_dir.exists():
-                        backup_dir.rename(target_dir)
-                    raise
-                if backup_dir.exists():
-                    shutil.rmtree(backup_dir)
+                    if target_dir.exists():
+                        target_dir.rename(backup_dir)
+                    try:
+                        staging_dir.rename(target_dir)
+                    except OSError:
+                        if backup_dir.exists() and not target_dir.exists():
+                            backup_dir.rename(target_dir)
+                        raise
+                    if backup_dir.exists():
+                        shutil.rmtree(backup_dir)
+                except PermissionError:
+                    if target_dir.exists():
+                        for child in list(target_dir.iterdir()):
+                            if child.is_dir():
+                                shutil.rmtree(child)
+                            else:
+                                child.unlink()
+                    else:
+                        target_dir.mkdir(parents=True, exist_ok=True)
+                    for child in list(staging_dir.iterdir()):
+                        shutil.move(str(child), str(target_dir / child.name))
+                    shutil.rmtree(staging_dir)
             except Exception:
                 if staging_dir.exists():
                     shutil.rmtree(staging_dir)
